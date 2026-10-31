@@ -2,6 +2,8 @@
 
 For operating the current build, start with [README](README.md), [the beginner/advanced tutorial](docs/guides/TUTORIAL.md), or [the quick cheat sheet](docs/guides/CHEATSHEET.md). This checklist includes future commands and goals; it is not an instruction sequence to run.
 
+**2026-10-31 priority update:** the original 136 floppies leave **November 9**, and 22 incoming floppies need a separate project. Prioritize measured saved-evidence recovery gains and useful bounded physical reread opportunities before that date, not new checklist scope. Word engine 8 adds separately labelled document parts; editable-v2 preserves observed controls as editorial notices, never guesses missing text. [Measured recovery](docs/recovery/DEEP_RECOVERY.md#additional-document-parts-and-editable-control-notices--2026-10-31) · [pre-departure plan](docs/testing/PRE_DEPARTURE_20261109.md). The broader DMDE-yield requirement stays open.
+
 ## Frozen v1 release scope — approved 2026-10-18
 
 The operator explicitly approved shipping the existing supported **scan → recovery → conversion → reports → ZIP** workflow. This is a release boundary, not a claim that all long-term research targets below are solved. Stop adding recovery research to the v1 critical path.

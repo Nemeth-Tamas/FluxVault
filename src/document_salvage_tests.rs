@@ -4,8 +4,105 @@ use std::io::Cursor;
 mod cfb_tests;
 #[path = "document_headerless_tests.rs"]
 mod headerless_tests;
+#[path = "document_story_tests.rs"]
+mod story_tests;
 #[path = "document_word6_tests.rs"]
 mod word6_tests;
+
+#[test]
+#[ignore = "requires FLUXVAULT_STORY_PROJECT; saved images only, no devices or tools"]
+fn inspect_saved_story_counts_read_only() {
+    let root = PathBuf::from(std::env::var_os("FLUXVAULT_STORY_PROJECT").unwrap());
+    let mut reports = Vec::new();
+    for disk in fs::read_dir(root.join("Recovery")).unwrap() {
+        let disk = disk.unwrap().path();
+        if !disk.is_dir() {
+            continue;
+        }
+        for entry in fs::read_dir(disk).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir()
+                && path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .ends_with("word_text_v7_hu")
+            {
+                reports.push(path.join("word-text.json"));
+            }
+        }
+    }
+    for path in reports {
+        let r: Report = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let image = fs::read(root.join("Images").join(&r.source_image)).unwrap();
+        assert_eq!(hash(&image), r.source_sha256);
+        let bad = r
+            .bad_lbas
+            .iter()
+            .chain(&r.excluded_cross_reader_conflicts)
+            .copied()
+            .collect();
+        for doc in r.documents {
+            let parts = stories::recover(&image, &doc.parent, &bad);
+            for part in &parts {
+                println!(
+                    "ADDITIONAL disk={} name={} kind={} readable={} gaps={} refusal={:?}",
+                    r.disk,
+                    doc.parent.path,
+                    part.subdocument.as_ref().unwrap().kind,
+                    part.segments.iter().map(|s| s.cp_count).sum::<usize>(),
+                    part.missing_text.iter().map(|g| g.cp_count).sum::<usize>(),
+                    part.refusal
+                );
+            }
+            let Ok(mapping) = parent_mapping(&image, &doc.parent, &bad) else {
+                continue;
+            };
+            let trace = Arc::new(Mutex::new(Trace {
+                allow_holes: false,
+                reads: vec![],
+                work: 0,
+            }));
+            let reader = Reader {
+                bytes: mapping.bytes.clone(),
+                sources: mapping.sources.clone(),
+                position: 0,
+                trace: trace.clone(),
+            };
+            let Ok(mut compound) = cfb::OpenOptions::new()
+                .strict()
+                .max_buffer_size(8192)
+                .open_with(reader)
+            else {
+                continue;
+            };
+            trace.lock().unwrap().allow_holes = true;
+            let Ok(word) = stream(
+                &mut compound,
+                "/WordDocument",
+                &trace,
+                &mapping.bytes,
+                &mapping.sources,
+            ) else {
+                continue;
+            };
+            let Ok(fib) = known(&word, 0, 108) else {
+                continue;
+            };
+            if u16at(fib, 0) != 0xa5ec {
+                continue;
+            }
+            let counts = (76..108)
+                .step_by(4)
+                .map(|at| u32at(fib, at))
+                .collect::<Vec<_>>();
+            println!(
+                "STORIES disk={} name={} counts={counts:?}",
+                r.disk, doc.parent.path
+            );
+        }
+    }
+}
 
 fn fixture(compressed: bool, mini: bool) -> (Vec<u8>, fat12::FileRecord, Vec<usize>) {
     let mut word = vec![0; 8192];
@@ -375,7 +472,26 @@ fn native_headerless_service_preserves_reuses_localizes_archives_and_rejects_tam
 }
 
 fn native_service_variant(short_name: &[u8; 11], headerless: bool) {
-    let (source, parent, _) = fixture(false, !headerless);
+    native_service_options(short_name, headerless, false);
+}
+#[test]
+fn native_story_cli_reuse_language_editable_archive_and_tamper_preserve_originals() {
+    native_service_options(b"BROKEN  DOC", false, true);
+}
+fn native_service_options(short_name: &[u8; 11], headerless: bool, parts: bool) {
+    let (mut source, parent) = if parts {
+        story_tests::fixture_stories(false)
+    } else {
+        let (image, parent, _) = fixture(false, !headerless);
+        (image, parent)
+    };
+    let extra_parts = if parts { 6 } else { 0 };
+    if parts {
+        let map = word_mapping(&source, &parent);
+        let at = 1024 + 905 * 2;
+        source[map.sources[at].unwrap()] = 0x13;
+        source[map.sources[at + 1].unwrap()] = 0;
+    }
     let word = word_mapping(&source, &parent);
     let physical = word.sources[1536].unwrap();
     let logical = if headerless {
@@ -443,11 +559,27 @@ fn native_service_variant(short_name: &[u8; 11], headerless: bool) {
     };
     let first = run().unwrap();
     assert_eq!(first.files, 0);
+    if parts {
+        let editable = &first.editable_editions[0];
+        assert_eq!(editable.paths.len(), 7);
+        let mut docx = zip::ZipArchive::new(fs::File::open(&editable.paths[2]).unwrap()).unwrap();
+        let mut xml = String::new();
+        docx.by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        assert!(xml.contains("Élőfejek és élőlábak"));
+        assert!(xml.contains("Nem a főszöveg része"));
+        assert!(xml.contains("MEGFIGYELT FORRÁSVEZÉRLŐKARAKTER") && xml.contains("U+0013 / CP 1"));
+    }
     let text = first.document_salvage.unwrap();
-    assert_eq!(text.text_segments, if headerless { 1 } else { 2 });
+    assert_eq!(
+        text.text_segments,
+        if headerless { 1 } else { 2 } + extra_parts
+    );
     assert_eq!(
         text.recovered_character_positions,
-        if headerless { 900 } else { 644 }
+        if headerless { 900 } else { 644 } + extra_parts * 4
     );
     assert_eq!(
         text.missing_character_positions,
@@ -455,7 +587,10 @@ fn native_service_variant(short_name: &[u8; 11], headerless: bool) {
     );
     assert_eq!(text.repaired_originals, 0);
     assert_eq!(text.engine_version, ENGINE_VERSION);
-    assert_eq!(text.readable_editions, 1);
+    assert_eq!(text.readable_editions, 1 + extra_parts);
+    assert_eq!(text.documents_with_text, 1);
+    assert_eq!(text.subdocuments_with_text, extra_parts);
+    assert_eq!(text.additional_character_positions, extra_parts * 4);
     let edition = &text.readable_edition_paths[0];
     let edition_bytes = fs::read(edition).unwrap();
     assert!(
@@ -525,9 +660,12 @@ fn native_service_variant(short_name: &[u8; 11], headerless: bool) {
     assert_eq!(value["physical_media_access"], false);
     assert_eq!(
         value["document_salvage"]["text_segments"],
-        if headerless { 1 } else { 2 }
+        if headerless { 1 } else { 2 } + extra_parts
     );
-    assert_eq!(value["document_salvage"]["readable_editions"], 1);
+    assert_eq!(
+        value["document_salvage"]["readable_editions"],
+        1 + extra_parts
+    );
     assert_eq!(value["document_salvage"]["customer_language"], "hu");
     let english = crate::cli::run(
         &[

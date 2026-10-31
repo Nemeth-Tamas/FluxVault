@@ -14,10 +14,13 @@ use std::{
 const MAX_CHARACTERS: usize = 200_000;
 const MAX_SEGMENTS: usize = 4096;
 const MAX_WORK: usize = 64 * 1024 * 1024;
-pub const ENGINE_VERSION: u32 = 7;
+pub const ENGINE_VERSION: u32 = 8;
 #[path = "document_cfb.rs"]
 mod cfb_recovery;
+#[path = "document_stories.rs"]
+mod stories;
 pub use cfb_recovery::Evidence as CfbEvidence;
+pub(crate) use stories::label as story_label;
 #[path = "document_word6.rs"]
 mod legacy;
 #[path = "document_probe.rs"]
@@ -101,6 +104,8 @@ pub struct Document {
     pub content_detection: Option<String>,
     #[serde(default)]
     pub legacy_text: Option<LegacyTextEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subdocument: Option<stories::Evidence>,
 }
 #[derive(Serialize, Deserialize)]
 struct Report {
@@ -130,6 +135,8 @@ pub struct SalvageResult {
     pub report_path: PathBuf,
     pub documents_examined: usize,
     pub documents_with_text: usize,
+    pub subdocuments_with_text: usize,
+    pub additional_character_positions: usize,
     pub text_segments: usize,
     pub recovered_character_positions: usize,
     pub missing_character_positions: usize,
@@ -457,7 +464,16 @@ fn decode_streams(
     parent: &fat12::FileRecord,
     word: &SparseStream,
     table: &SparseStream,
+    metadata: BTreeSet<u64>,
+) -> Result<Document, String> {
+    decode_streams_view(parent, word, table, metadata, None)
+}
+fn decode_streams_view(
+    parent: &fat12::FileRecord,
+    word: &SparseStream,
+    table: &SparseStream,
     mut metadata: BTreeSet<u64>,
+    view: Option<stories::Evidence>,
 ) -> Result<Document, String> {
     let fib = known(word, 0, 426)?;
     let version = u16at(fib, 2);
@@ -578,11 +594,20 @@ fn decode_streams(
     {
         return Err("Word character-position sequence/range refused".into());
     }
+    let (view_start, view_end) = if let Some(scope) = &view {
+        stories::validate_scope(fib, cps[pieces], scope)?;
+        (
+            scope.global_cp_start,
+            scope.global_cp_start + scope.declared_positions,
+        )
+    } else {
+        (0, main)
+    };
     let mut doc = Document {
         parent: parent.clone(),
         status: "text_salvaged_original_still_incomplete".into(),
         refusal: None,
-        main_characters: Some(main),
+        main_characters: Some(view_end - view_start),
         table_stream: Some(name.into()),
         metadata_lbas: metadata.into_iter().collect(),
         segments: vec![],
@@ -596,10 +621,14 @@ fn decode_streams(
         incomplete_fib,
         content_detection: None,
         legacy_text: None,
+        subdocument: view,
     };
     for i in 0..pieces {
-        if cps[i] >= main {
+        if cps[i] >= view_end {
             break;
+        }
+        if cps[i + 1] <= view_start {
+            continue;
         }
         let pcd = (pieces + 1) * 4 + i * 8;
         if u16at(plc, pcd) & 4 != 0 {
@@ -614,12 +643,12 @@ fn decode_streams(
             return Err("Invalid compressed Word offset".into());
         }
         let begin = if compressed { fc / 2 } else { fc };
-        let end_cp = cps[i + 1].min(main);
+        let end_cp = cps[i + 1].min(view_end);
         let length = (end_cp - cps[i]) * width;
         if begin < fib_end || begin.checked_add(length).is_none_or(|end| end > cb_mac) {
             return Err("Word piece crosses meaningful stream bounds".into());
         }
-        let mut cursor = cps[i];
+        let mut cursor = cps[i].max(view_start);
         while cursor < end_cp {
             let offset = begin + (cursor - cps[i]) * width;
             if word.sources[offset..offset + width]
@@ -628,7 +657,7 @@ fn decode_streams(
             {
                 gap(
                     &mut doc.missing_text,
-                    cursor,
+                    cursor - view_start,
                     1,
                     "acquisition_unreadable_or_allocation_unmapped",
                 );
@@ -669,7 +698,7 @@ fn decode_streams(
             let Some(character) = character else {
                 gap(
                     &mut doc.missing_text,
-                    cursor,
+                    cursor - view_start,
                     1,
                     "invalid_or_split_UTF16_surrogate_not_replaced",
                 );
@@ -684,7 +713,7 @@ fn decode_streams(
                 "UTF-16LE"
             };
             let append = doc.segments.last().is_some_and(|s| {
-                s.cp_start + s.cp_count == cursor
+                s.cp_start + s.cp_count == cursor - view_start
                     && s.word_stream_offset + s.encoded_bytes == offset
                     && s.encoding == encoding
             });
@@ -694,7 +723,7 @@ fn decode_streams(
                 }
                 doc.segments.push(TextSegment {
                     path: String::new(),
-                    cp_start: cursor,
+                    cp_start: cursor - view_start,
                     cp_count: 0,
                     word_stream_offset: offset,
                     encoded_bytes: 0,
@@ -718,8 +747,11 @@ fn decode_streams(
         s.bytes = s.text.len();
         s.sha256 = hash(s.text.as_bytes());
         s.path = format!(
-            "word_{:08x}_cp_{:08x}_{}.txt",
+            "word_{:08x}_{}cp_{:08x}_{}.txt",
             parent.directory_entry_offset,
+            doc.subdocument
+                .as_ref()
+                .map_or(String::new(), |s| format!("{}_", s.kind)),
             s.cp_start,
             &s.sha256[..12]
         );
@@ -819,7 +851,7 @@ pub(crate) fn preserve(
         if legacy_only && parent.metadata_lbas.iter().any(|l| bad.contains(l)) {
             continue;
         }
-        let mut d = match extract(image, parent, &bad) {
+        let d = match extract(image, parent, &bad) {
             Ok(doc) if legacy_only && doc.legacy_text.is_none() => continue,
             Ok(doc) => doc,
             Err(_) if legacy_only => continue,
@@ -841,56 +873,72 @@ pub(crate) fn preserve(
                 incomplete_fib: None,
                 content_detection: None,
                 legacy_text: None,
+                subdocument: None,
             },
         };
-        if !named_word {
-            d.content_detection = Some("Readable compound-file signature dispatched to Word validation despite the filename extension. Root WordDocument/table streams and FIB/CLX mappings must still validate; the original name and bytes are unchanged.".into());
-        }
-        if positions + d.main_characters.unwrap_or(0) > 500_000 {
-            limits = true;
-            break;
-        }
-        positions += d.main_characters.unwrap_or(0);
-        if !d.segments.is_empty() {
-            match readable_html::render_in_language(
-                &d,
-                &native.source_image,
-                &native.source_sha256,
-                language,
-            ) {
-                Ok(html) if edition_bytes + html.len() <= fat12::MAX_IMAGE_BYTES * 2 => {
-                    edition_bytes += html.len();
-                    let sha = hash(html.as_bytes());
-                    d.readable_edition = Some(ReadableEdition {
-                        path: format!(
-                            "word_{:08x}_readable_{}.html",
-                            d.parent.directory_entry_offset,
-                            &sha[..12]
-                        ),
-                        bytes: html.len(),
-                        sha256: sha,
-                        repaired_original: false,
-                        html,
-                    });
-                }
-                Ok(_) => {
-                    limits = true;
-                    d.edition_refusal =
-                        Some("Combined readable edition size ceiling; raw text retained".into());
-                }
-                Err(e) => {
-                    limits = true;
-                    d.edition_refusal = Some(e);
+        let mut additions = if !legacy_only && d.refusal.is_none() {
+            stories::recover(image, parent, &bad)
+        } else {
+            Vec::new()
+        };
+        let detection = if !named_word {
+            Some("Readable compound-file signature dispatched to Word validation despite the filename extension. Root WordDocument/table streams and FIB/CLX mappings must still validate; the original name and bytes are unchanged.".to_owned())
+        } else {
+            None
+        };
+        for mut d in std::iter::once(d).chain(additions.drain(..)) {
+            d.content_detection = detection.clone();
+            if documents.len() >= 64 {
+                limits = true;
+                break;
+            }
+            if positions + d.main_characters.unwrap_or(0) > 500_000 {
+                limits = true;
+                break;
+            }
+            positions += d.main_characters.unwrap_or(0);
+            if !d.segments.is_empty() {
+                match readable_html::render_in_language(
+                    &d,
+                    &native.source_image,
+                    &native.source_sha256,
+                    language,
+                ) {
+                    Ok(html) if edition_bytes + html.len() <= fat12::MAX_IMAGE_BYTES * 2 => {
+                        edition_bytes += html.len();
+                        let sha = hash(html.as_bytes());
+                        d.readable_edition = Some(ReadableEdition {
+                            path: format!(
+                                "word_{:08x}_readable_{}.html",
+                                d.parent.directory_entry_offset,
+                                &sha[..12]
+                            ),
+                            bytes: html.len(),
+                            sha256: sha,
+                            repaired_original: false,
+                            html,
+                        });
+                    }
+                    Ok(_) => {
+                        limits = true;
+                        d.edition_refusal = Some(
+                            "Combined readable edition size ceiling; raw text retained".into(),
+                        );
+                    }
+                    Err(e) => {
+                        limits = true;
+                        d.edition_refusal = Some(e);
+                    }
                 }
             }
+            documents.push(d);
         }
-        documents.push(d);
     }
     if documents.is_empty() {
         return Ok(None);
     }
     let report=Report{schema_version:1,engine_version:ENGINE_VERSION,customer_language:language.code().into(),disk:native.disk,attempt:native.attempt,source_image:native.source_image.clone(),source_sha256:native.source_sha256.clone(),bad_lbas:bad.into_iter().collect(),excluded_cross_reader_conflicts:conflicts,documents,limits_reached:limits,
-        warning:"FORENSIC TEXT SALVAGE, NOT A REPAIRED DOC OR COMPLETE DOCUMENT. Only readable main-document characters with validated CFB/FIB/CLX mappings are decoded to separate UTF-8 segments. Character-position gaps remain explicit in text reports and generated offline HTML editions; segments are not silently concatenated, unknown bytes never become text, and invalid UTF-16 is not replaced. Formatting, tables, revisions, headers/footnotes, objects, field interpretation and original semantics are not recovered/certified. Encrypted/unsupported documents or missing required metadata are refused. Selective mapping may bypass unrelated missing directory entries, but never certifies the entire compound container. No dictionary/brute-force guessing; original images/native results remain unchanged. Text/editions are excluded from normal whole-file counts, conversion and delivery.".into()};
+        warning:"FORENSIC TEXT SALVAGE, NOT A REPAIRED DOC OR COMPLETE DOCUMENT. Readable main text and explicitly labelled supported Word97+ subdocuments use validated CFB/FIB/CLX mappings. Subdocument CP ranges are local; their global start and FIB count field are recorded, never silently mixed into the main body. Gaps remain explicit; unknown bytes never become text and invalid UTF-16 is not replaced. Page placement, note/anchor associations, formatting, tables, revisions, objects, field interpretation and original semantics are not recovered/certified. Encrypted/unsupported documents or missing required metadata are refused. Selective mapping does not certify the entire compound container; additional parts currently require strict CFB mapping. No dictionary/brute-force guessing; original images/native results remain unchanged. Text/editions are excluded from normal whole-file counts, conversion and delivery.".into()};
     let serialized = serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?;
     if serialized.len() > 16 * 1024 * 1024 {
         return Err("Document provenance ceiling; no publication".into());
@@ -972,12 +1020,31 @@ pub(crate) fn preserve(
         readable_edition_paths: editions.iter().map(|e| output.join(&e.path)).collect(),
         output_directory: output,
         report_path,
-        documents_examined: report.documents.len(),
+        documents_examined: report
+            .documents
+            .iter()
+            .map(|d| d.parent.directory_entry_offset)
+            .collect::<BTreeSet<_>>()
+            .len(),
         documents_with_text: report
             .documents
             .iter()
             .filter(|d| !d.segments.is_empty())
+            .map(|d| d.parent.directory_entry_offset)
+            .collect::<BTreeSet<_>>()
+            .len(),
+        subdocuments_with_text: report
+            .documents
+            .iter()
+            .filter(|d| d.subdocument.is_some() && !d.segments.is_empty())
             .count(),
+        additional_character_positions: report
+            .documents
+            .iter()
+            .filter(|d| d.subdocument.is_some())
+            .flat_map(|d| &d.segments)
+            .map(|s| s.cp_count)
+            .sum(),
         text_segments: segments.len(),
         recovered_character_positions: segments.iter().map(|s| s.cp_count).sum(),
         missing_character_positions: report

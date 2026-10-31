@@ -44,6 +44,7 @@ pub(super) fn decode(
         cfb_recovery: None, strict_parser_refusal: None,
         readable_edition: None, edition_refusal: None, incomplete_fib: None,
         content_detection: None,
+        subdocument: None,
         legacy_text: Some(LegacyTextEvidence {
             fib_version: 0x65, fib_charset: charset, fib_language: language,
             code_page: page, encoding_basis: basis.into(), font_overrides_interpreted: false,

@@ -84,17 +84,11 @@ pub(super) fn run_advanced(
         .ok_or("recovery command requires a positive disk number")?;
     match positional[1].as_str() {
         "extract" | "documents" => {
-            let statistics = imaging::load_project_statistics(&project.images_dir())?;
-            let disk = statistics
-                .disks
-                .iter()
-                .find(|d| d.disk_number == disk_number)
-                .ok_or("Disk has no saved images")?;
             let attempts = imaging::load_attempts_for_disk(&project.images_dir(), disk_number)?;
-            let attempt = attempts
-                .iter()
-                .find(|a| a.attempt_number == disk.best_attempt_number)
-                .ok_or("Selected attempt missing")?;
+            // A targeted saved-disk operation must not hash/decompress every
+            // other label first. The same verified selection policy is applied
+            // to this disk's complete attempt set, including explicit selection.
+            let attempt = imaging::best_attempt(&attempts).ok_or("Disk has no saved images")?;
             let progress = |s: &str| eprintln!("{s}");
             let service = if include_deleted {
                 fat12_recovery::recover_deleted_attempt

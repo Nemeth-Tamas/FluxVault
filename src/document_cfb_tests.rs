@@ -648,6 +648,14 @@ fn saved_word_reports_replay_source_extents_and_readable_editions() {
                         .file_name()
                         .to_string_lossy()
                         .ends_with("_word_text_v7_en")
+                    && !folder
+                        .file_name()
+                        .to_string_lossy()
+                        .ends_with("_word_text_v8_hu")
+                    && !folder
+                        .file_name()
+                        .to_string_lossy()
+                        .ends_with("_word_text_v8_en")
             {
                 continue;
             }
@@ -677,6 +685,17 @@ fn saved_word_reports_replay_source_extents_and_readable_editions() {
                 }
                 documents += 1;
                 assert!(!doc.repaired_original && !doc.customer_delivery_certified);
+                if let Some(scope) = &doc.subdocument {
+                    let replay = stories::recover(&image, &doc.parent, &bad)
+                        .into_iter()
+                        .find(|d| d.subdocument.as_ref() == Some(scope))
+                        .expect("Subdocument no longer matches source FIB/CLX scope");
+                    assert_eq!(
+                        serde_json::to_value(&doc.segments).unwrap(),
+                        serde_json::to_value(&replay.segments).unwrap()
+                    );
+                    assert_eq!(doc.main_characters, replay.main_characters);
+                }
                 assert!(doc.metadata_lbas.iter().all(|l| !bad.contains(l)));
                 for s in &mut doc.segments {
                     s.text =

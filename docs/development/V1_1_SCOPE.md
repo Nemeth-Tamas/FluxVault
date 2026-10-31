@@ -1,5 +1,7 @@
 # v1.1 — faster feeding, fewer stalls
 
+**Scope update, 2026-10-31:** the operator now prioritizes deeper recovery before the original 136 disks leave November 9, with 22 incoming disks kept separate. The earlier throughput-only boundary below is historical, not a prohibition on the newly requested recovery work. [Word engine 8 / editable-v2 measurements](../recovery/DEEP_RECOVERY.md#additional-document-parts-and-editable-control-notices--2026-10-31) and [pre-departure priorities](../testing/PRE_DEPARTURE_20261109.md). Stable v1 remains unchanged.
+
 ## Live prefix-handoff / full-chain pilot passed — 2026-10-19
 
 Fresh fixture: `C:\Users\User\Desktop\FluxVault-Test\V1_1-Live-20261019-04e8f3e0`. Internal 001 = **disposable WinWord 1**, internal 002 = **customer 007** (not customer 002). Operator confirmed identities, open protection holes and both removals. All source access read-only; no code/stable release changed during testing. `LIVE_TEST_IDENTITIES.md` in the fixture records details.

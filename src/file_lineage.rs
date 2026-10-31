@@ -301,6 +301,9 @@ fn trace(project: &ProjectState, disk: u32, rel: &Path, depth: usize) -> Result<
                                 if seg["path"] == name.as_ref() {
                                     let mut f = seg.clone();
                                     f["parent"] = doc["parent"].clone();
+                                    if !doc["subdocument"].is_null() {
+                                        f["subdocument"] = doc["subdocument"].clone();
+                                    }
                                     if collection == "text_segments" {
                                         f["source_extents"] = doc["source_extents"].clone();
                                     }
@@ -318,10 +321,18 @@ fn trace(project: &ProjectState, disk: u32, rel: &Path, depth: usize) -> Result<
                         }
                     }
                     if doc["readable_edition"]["path"] == name.as_ref() {
-                        matches.push((json!({"sha256":doc["readable_edition"]["sha256"],"parent":doc["parent"],"segments":doc["segments"]}),"readable_edition",false));
+                        let mut f = json!({"sha256":doc["readable_edition"]["sha256"],"parent":doc["parent"],"segments":doc["segments"]});
+                        if !doc["subdocument"].is_null() {
+                            f["subdocument"] = doc["subdocument"].clone();
+                        }
+                        matches.push((f, "readable_edition", false));
                     }
                     if doc["editable_edition"]["path"] == name.as_ref() {
-                        matches.push((json!({"sha256":doc["editable_edition"]["sha256"],"parent":doc["parent"],"source_extents":doc["source_extents"],"segments":doc["segments"]}),"editable_text_edition",false));
+                        let mut f = json!({"sha256":doc["editable_edition"]["sha256"],"parent":doc["parent"],"source_extents":doc["source_extents"],"segments":doc["segments"]});
+                        if !doc["source_record"]["subdocument"].is_null() {
+                            f["subdocument"] = doc["source_record"]["subdocument"].clone();
+                        }
+                        matches.push((f, "editable_text_edition", false));
                     }
                 }
             }

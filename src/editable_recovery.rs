@@ -75,6 +75,39 @@ fn escape(s: &str) -> Result<String, String> {
         .replace('"', "&quot;")
         .replace('\'', "&apos;"))
 }
+fn xml_text_character(c: char) -> bool {
+    matches!(c, '\t' | '\r' | '\n') || c >= '\u{20}' && c != '\u{fffe}' && c != '\u{ffff}'
+}
+fn control_blocks(
+    out: &mut Vec<(bool, String)>,
+    s: &str,
+    start: u64,
+    language: Language,
+) -> Result<(), String> {
+    let mut run = String::new();
+    let mut cp = start;
+    let mut controls = 0;
+    for c in s.chars() {
+        if xml_text_character(c) {
+            run.push(c);
+        } else {
+            controls += 1;
+            if controls > 4096 {
+                return Err("Editable source-control notice ceiling; raw text preserved".into());
+            }
+            if !run.is_empty() {
+                out.push((false, std::mem::take(&mut run)));
+            }
+            out.push((true,format!("{} U+{:04X} / CP {cp}. {}",language.text("MEGFIGYELT FORRÁSVEZÉRLŐKARAKTER:","OBSERVED SOURCE CONTROL:"),c as u32,
+                language.text("Szerkesztői jelölés, nem forrásszöveg vagy kitalált tartalom. A vezérlőkódot nem hajtjuk végre.","Editorial notice, not source text or guessed content. The control code is not executed."))));
+        }
+        cp += c.len_utf16() as u64;
+    }
+    if !run.is_empty() {
+        out.push((false, run));
+    }
+    Ok(())
+}
 fn paragraph(body: &mut String, text: &str, style: &str) -> Result<(), String> {
     let escaped = escape(text)?
         .replace("\r\n", "\n")
@@ -158,6 +191,7 @@ fn blocks(
     doc: &Value,
     word: bool,
     language: Language,
+    control_mode: bool,
 ) -> Result<Vec<(bool, String)>, String> {
     let mut out: Vec<(bool, String)> = Vec::new();
     let mut previous = 0u64;
@@ -208,7 +242,12 @@ fn blocks(
             if characters > MAX {
                 return Err("Editable decoded text exceeds bound".into());
             }
-            if word && start == previous && out.last().is_some_and(|(editorial, _)| !editorial) {
+            if control_mode && s.chars().any(|c| !xml_text_character(c)) {
+                control_blocks(&mut out, &s, start, language)?;
+            } else if word
+                && start == previous
+                && out.last().is_some_and(|(editorial, _)| !editorial)
+            {
                 out.last_mut().unwrap().1.push_str(&s);
             } else {
                 out.push((false, s));
@@ -238,6 +277,21 @@ fn blocks(
             "Word6 szöveges értelmezés a rögzített karakterkészlet vagy területi beállítás alapján. A betűtípusonkénti szimbólumok és az eredeti formázás/jelentés nem igazolt; részletek a word-text.json fájlban.",
             "Word6 text interpretation using the recorded charset or locale fallback. Font-specific glyphs and original formatting/meaning remain unverified; see word-text.json.",
         ).into()));
+    }
+    if word && let Some(scope) = doc["subdocument"].as_object() {
+        let kind = scope
+            .get("kind")
+            .and_then(Value::as_str)
+            .ok_or("Missing document part kind")?;
+        let start = scope
+            .get("global_cp_start")
+            .and_then(Value::as_u64)
+            .ok_or("Missing document part CP")?;
+        out.insert(0,(true,format!("{}: {}. {} {}. {}",
+            language.text("Külön kimentett dokumentumrész","Separately recovered document part"),
+            crate::document_salvage::story_label(kind,language),
+            language.text("Eredeti globális kezdőpozíció:","Original global CP start:"),start,
+            language.text("Nem a főszöveg része. Az oldalelhelyezés, jegyzetszámok és hivatkozások nem igazoltak.","Not main-body text. Page placement, note numbering and anchor associations remain unverified."))));
     }
     if word
         && doc["main_characters"]
@@ -293,8 +347,12 @@ pub(crate) fn preserve(
         return Err("Editable document count exceeds bound".into());
     }
     let digest = hash(&input);
+    // Separate immutable publication for explicit source-control notices.
+    // Never reinterpret/overwrite an earlier v1 edition/refusal inventory.
+    let control_mode = word && report["engine_version"].as_u64().is_some_and(|v| v >= 8);
+    let edition_version = if control_mode { 2 } else { 1 };
     let folder = format!(
-        "attempt_{:03}_{}_editable_v1_{}_{}",
+        "attempt_{:03}_{}_editable_v{edition_version}_{}_{}",
         native.attempt,
         if word { "word" } else { "rtf" },
         language.code(),
@@ -315,7 +373,9 @@ pub(crate) fn preserve(
         let name = parent["path"]
             .as_str()
             .unwrap_or("unknown original filename");
-        match blocks(directory, doc, word, language).and_then(|b| docx(name, &b, language)) {
+        match blocks(directory, doc, word, language, control_mode)
+            .and_then(|b| docx(name, &b, language))
+        {
             Ok(bytes) => {
                 total += bytes.len();
                 if total > MAX {
@@ -330,10 +390,16 @@ pub(crate) fn preserve(
             Err(error) => refusals.push(json!({"original_path":name,"reason":error})),
         }
     }
-    let record = json!({"schema_version":1,"disk":native.disk,"attempt":native.attempt,"source_sha256":native.source_sha256,
+    let mut record = json!({"schema_version":1,"disk":native.disk,"attempt":native.attempt,"source_sha256":native.source_sha256,
         "customer_language":language.code(),"source_text_report":report_path.strip_prefix(recovery_disk).map_err(|_|"Foreign editable source report")?.to_string_lossy().replace('\\',"/"),"source_text_report_sha256":digest,
         "documents":records,"refusals":refusals,"repaired_originals":0,"customer_delivery_certified":false,
         "limits":"New editable DOCX carries only hash-bound verified decoded text and separately labelled gap/editorial notices. Original container, formatting, embedded objects and semantic completeness are not repaired/certified. No host tools or media reads; original images/text/HTML remain unchanged. Editions do not increase whole-file yield or ordinary conversion totals."});
+    if control_mode {
+        record["edition_engine_version"] = json!(2);
+        record["observed_control_presentation"] = json!(
+            "XML-incompatible observed Word controls appear only as explicit editorial U+code/local-CP notices; raw decoded text and encoded source remain unchanged. No field/macro is executed or interpreted, and inserted notices are not recovered characters."
+        );
+    }
     let serialized = serde_json::to_vec_pretty(&record).map_err(|e| e.to_string())?;
     if serialized.len() > MAX {
         return Err("Editable provenance exceeds bound".into());
@@ -394,6 +460,40 @@ fn write_new(path: &Path, b: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn observed_controls_are_editorial_notices_with_utf16_cp_not_replacement_text() {
+        let source = "A😀\u{13} PAGE \u{14}9\u{15}\nő";
+        let mut out = Vec::new();
+        control_blocks(&mut out, source, 100, Language::English).unwrap();
+        assert_eq!(out.iter().filter(|(editorial, _)| *editorial).count(), 3);
+        assert!(out[1].1.contains("U+0013 / CP 103"));
+        assert_eq!(
+            out.iter()
+                .filter(|(editorial, _)| !*editorial)
+                .map(|(_, s)| s.as_str())
+                .collect::<String>(),
+            "A😀 PAGE 9\nő"
+        );
+        let bytes = docx("Original.doc", &out, Language::English).unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut xml = String::new();
+        archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        assert!(xml.contains("OBSERVED SOURCE CONTROL") && xml.contains("CP 103"));
+        assert!(!xml.contains("<w:fldChar") && !xml.contains("\u{13}"));
+        assert_eq!(source, "A😀\u{13} PAGE \u{14}9\u{15}\nő");
+        let mut hu = Vec::new();
+        control_blocks(&mut hu, "\u{13}", 0, Language::Hungarian).unwrap();
+        assert!(hu[0].1.contains("MEGFIGYELT FORRÁSVEZÉRLŐKARAKTER"));
+    }
+    #[test]
+    fn observed_control_notices_are_bounded_and_raw_xml_still_refuses_controls() {
+        assert!(control_blocks(&mut vec![], &"\0".repeat(4097), 0, Language::English).is_err());
+        assert!(escape("\0").is_err());
+    }
     #[test]
     fn deterministic_editable_package_preserves_source_text_and_localizes_only_notices() {
         let blocks = vec![

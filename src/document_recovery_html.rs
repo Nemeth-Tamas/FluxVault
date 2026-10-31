@@ -29,7 +29,21 @@ pub(super) fn render(doc: &Document, source: &str, sha: &str) -> Result<String, 
 :root{color-scheme:light}*{box-sizing:border-box}body{margin:0;background:#f1f4f8;color:#203047;font:16px/1.65 system-ui,Segoe UI,sans-serif}main{max-width:940px;margin:36px auto;padding:0 24px 48px}header,.segment,aside{background:#fff;border:1px solid #d6dfeb;border-radius:12px;padding:24px;margin-bottom:18px}.eyebrow{font-size:12px;font-weight:700;letter-spacing:.12em;color:#426391}h1{font-size:27px;line-height:1.2;overflow-wrap:anywhere}h2{font-size:16px;margin:0 0 12px}.warning,.gap{border-left:5px solid #b23336;background:#fff4f3}.gap{padding:16px 20px;margin:16px 0;border-radius:6px;color:#792627}.meta{font-size:13px;color:#556880;overflow-wrap:anywhere}.segment pre{font:16px/1.7 system-ui,Segoe UI,sans-serif;white-space:pre-wrap;overflow-wrap:anywhere;margin:0}.range{font-size:12px;letter-spacing:.04em;color:#426391}code{font-size:12px}footer{font-size:12px;color:#556880}@media(max-width:600px){main{margin:18px auto;padding:0 12px 28px}header,.segment,aside{padding:18px}}@media print{body{background:white}main{margin:0;max-width:none;padding:0}header,.segment,aside{border-radius:0}h2,.range{break-after:avoid}.gap{break-inside:avoid}}
 </style></head><body><main><header><div class="eyebrow">FLUXVAULT / FORENSIC RECOVERY EDITION</div>"#,
     );
-    write!(html,"<h1>{}</h1><p>Readable main-text segments from an incomplete Word document.</p><div class=\"meta\">Source image: {}<br>SHA-256: <code>{}</code><br>Declared main-text positions: {} · Readable: {} · Missing/invalid: {}</div></header>",escaped(&doc.parent.path),escaped(source),escaped(sha),doc.main_characters.unwrap_or(0),doc.segments.iter().map(|s|s.cp_count).sum::<usize>(),doc.missing_text.iter().map(|g|g.cp_count).sum::<usize>()).unwrap();
+    let (description, count_label) = if doc.subdocument.is_some() {
+        (
+            "Readable separately mapped document-part text.",
+            "Declared document-part positions:",
+        )
+    } else {
+        (
+            "Readable main-text segments from an incomplete Word document.",
+            "Declared main-text positions:",
+        )
+    };
+    write!(html,"<h1>{}</h1><p>{description}</p><div class=\"meta\">Source image: {}<br>SHA-256: <code>{}</code><br>{count_label} {} · Readable: {} · Missing/invalid: {}</div></header>",escaped(&doc.parent.path),escaped(source),escaped(sha),doc.main_characters.unwrap_or(0),doc.segments.iter().map(|s|s.cp_count).sum::<usize>(),doc.missing_text.iter().map(|g|g.cp_count).sum::<usize>()).unwrap();
+    if let Some(scope) = &doc.subdocument {
+        write!(html,"<aside class=\"warning\"><h2>Recovered document part</h2><p>{}</p><p>Local CP ranges belong only to this part. Original global CP start: {}. This text is not inserted into the main body; page placement, note numbering and anchor associations remain unverified.</p></aside>",escaped(super::story_label(&scope.kind,crate::final_report::Language::English)),scope.global_cp_start).unwrap();
+    }
     html.push_str("<aside class=\"warning\"><h2>Generated edition — not the original document</h2><p>Only source-mapped readable text is shown. Missing positions are marked, never guessed. Segment boundaries remain visible. Formatting, tables, pictures, fields, revisions and original meaning are not reconstructed or certified. This HTML is a new presentation of forensic text, not a repaired DOC.</p><p class=\"meta\">CP ranges are zero-based Word character positions (UTF-16 code units). Non-whitespace control characters are displayed as literal Unicode escape labels. Consult word-text.json and the separate text files for original decoded characters and exact source extents.</p></aside>");
     if let Some(detection) = &doc.content_detection {
         write!(
@@ -94,6 +108,9 @@ pub(super) fn render_in_language(
     }
     let mut slots = crate::edition_language::Slots::default();
     let mut masked = doc.clone();
+    if let Some(scope) = &mut masked.subdocument {
+        scope.kind = slots.protect(super::story_label(&scope.kind, language).to_owned());
+    }
     masked.parent.path = slots.protect(escaped(&doc.parent.path));
     for (original, segment) in doc.segments.iter().zip(&mut masked.segments) {
         segment.text = slots.protect(escaped(&original.text));

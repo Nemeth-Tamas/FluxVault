@@ -66,6 +66,23 @@ pub(crate) fn hungarian_markup(mut template: String) -> String {
             "Readable main-text segments from an incomplete Word document.",
             "Hiányos Word-dokumentum olvasható főszövegrészei.",
         ),
+        (
+            "Readable separately mapped document-part text.",
+            "Külön leképezett dokumentumrész olvasható szövege.",
+        ),
+        (
+            "Declared document-part positions:",
+            "Rögzített dokumentumrész-pozíciók:",
+        ),
+        ("Recovered document part", "Kimentett dokumentumrész"),
+        (
+            "Local CP ranges belong only to this part. Original global CP start:",
+            "A helyi CP-tartományok csak ehhez a részhez tartoznak. Eredeti globális kezdőpozíció:",
+        ),
+        (
+            "This text is not inserted into the main body; page placement, note numbering and anchor associations remain unverified.",
+            "Ez a szöveg nincs a főszövegbe beillesztve; az oldalon elfoglalt hely, jegyzetszámozás és hivatkozások nem igazoltak.",
+        ),
         ("Source image:", "Forráslemez-kép:"),
         ("Source:", "Forrás:"),
         (
