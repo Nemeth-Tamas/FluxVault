@@ -100,6 +100,8 @@ pub struct RecoveryResult {
     pub deleted_entries_examined: usize,
     pub deleted_surviving_chain_files: usize,
     pub deleted_contiguous_hypotheses: usize,
+    pub unallocated_regions_scanned: usize,
+    pub unallocated_bytes_scanned: usize,
     pub deleted_warning: Option<String>,
     pub fragments: Option<crate::fragments::FragmentResult>,
     pub document_salvage: Option<crate::document_salvage::SalvageResult>,
@@ -239,7 +241,11 @@ fn recover_with_mode(
     lock.try_lock()
         .map_err(|_| "Native recovery already running for this disk")?;
     let folder = if include_deleted {
-        format!("attempt_{:03}_deleted_v1", attempt.attempt_number)
+        format!(
+            "attempt_{:03}_deleted_v{}",
+            attempt.attempt_number,
+            fat12::DELETED_ENGINE_VERSION
+        )
     } else if attempt.attempt_number == 0 {
         format!("legacy_native_v{}", fat12::RECOVERY_ENGINE_VERSION)
     } else {
@@ -252,8 +258,9 @@ fn recover_with_mode(
     let output = disk_directory.join(folder);
     let report_path = if include_deleted {
         recovery_disk.join(format!(
-            "attempt_{:03}_deleted_v1.json",
-            attempt.attempt_number
+            "attempt_{:03}_deleted_v{}.json",
+            attempt.attempt_number,
+            fat12::DELETED_ENGINE_VERSION
         ))
     } else {
         recovery_disk.join(format!(
@@ -285,7 +292,7 @@ fn recover_with_mode(
             || report
                 .deleted
                 .as_ref()
-                .is_some_and(|d| d.engine_version != 1)
+                .is_some_and(|d| d.engine_version != fat12::DELETED_ENGINE_VERSION)
             || report.bad_lbas() != expected_bad
         {
             return Err("Native recovery evidence/settings changed; reuse refused".into());
@@ -348,7 +355,7 @@ fn recover_with_mode(
     let (deleted, mut carved) = if include_deleted {
         let a = analysis.as_ref().ok_or("Deleted-entry recovery needs an evidence-supported FAT12 layout; raw carving cannot establish deletion status")?;
         progress(
-            "Opt-in deleted recovery: checking surviving chains and validated free-contiguous hypotheses; default delivery unchanged...",
+            "Opt-in forensic recovery: checking deleted entries and unallocated signatures; default delivery unchanged...",
         );
         let (deleted, carved) = fat12::analyze_deleted(&snapshot, a)?;
         (Some(deleted), carved)
@@ -554,6 +561,14 @@ fn result(
             .deleted
             .as_ref()
             .map_or(0, |d| d.contiguous_hypotheses),
+        unallocated_regions_scanned: report
+            .deleted
+            .as_ref()
+            .map_or(0, |d| d.unallocated_regions_scanned),
+        unallocated_bytes_scanned: report
+            .deleted
+            .as_ref()
+            .map_or(0, |d| d.unallocated_bytes_scanned),
         deleted_warning: report.deleted.as_ref().map(|d| d.warning.clone()),
         fragments: None,
         document_salvage: None,
@@ -821,6 +836,8 @@ mod tests {
             b"explicit candidate",
         );
         image[19 * 512 + 64] = 0xe5;
+        let entryless = b"{\\rtf1 no surviving directory entry}";
+        image[37 * 512..37 * 512 + entryless.len()].copy_from_slice(entryless);
         let _ = rebind_fixture(&project, &attempt, &image);
         let invoke = |args: &[&str]| {
             crate::cli::run(
@@ -843,9 +860,29 @@ mod tests {
         assert_eq!(result["physical_media_access"], false);
         assert_eq!(result["default_delivery_changed"], false);
         assert_eq!(result["recovery"]["includes_deleted"], true);
-        assert_eq!(result["recovery"]["files"], 1);
+        assert_eq!(result["recovery"]["files"], 2);
+        assert!(
+            result["recovery"]["unallocated_bytes_scanned"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert!(
+            result["recovery"]["output_directory"]
+                .as_str()
+                .unwrap()
+                .ends_with("deleted_v2")
+        );
         assert_eq!(result["recovery"]["reused"], false);
         assert!(!project.extracted_dir().join("001").exists());
+        assert!(invoke(&["recovery", "extract", "all"]).is_err());
+        let batch = invoke(&["recovery", "extract", "all", "--include-deleted", "--json"]).unwrap();
+        let batch: serde_json::Value = serde_json::from_str(&batch.output).unwrap();
+        assert_eq!(batch["physical_media_access"], false);
+        assert_eq!(batch["files"], 2);
+        assert_eq!(batch["disks"], 1);
+        assert_eq!(batch["recovery"][0]["reused"], true);
+        assert_eq!(batch["default_delivery_changed"], false);
         let human = invoke(&["recovery", "extract", "1", "--include-deleted"]).unwrap();
         assert!(human.output.contains("verified result reused"));
         assert!(
@@ -861,6 +898,25 @@ mod tests {
             read_snapshot(&project.images_dir().join("001_attempt_001.img")).unwrap(),
             image
         );
+        fs::remove_dir_all(project.root()).unwrap();
+    }
+
+    #[test]
+    fn forensic_batch_records_unsupported_layout_but_refuses_changed_evidence() {
+        let (project, attempt, mut image) = fixture(&[34]);
+        image.fill(0);
+        let _ = rebind_fixture(&project, &attempt, &image);
+        let args = ["recovery", "extract", "all", "--include-deleted", "--json"].map(str::to_owned);
+        let response = crate::cli::run(&args, project.root()).unwrap();
+        assert_eq!(response.exit_code, 3);
+        let value: serde_json::Value = serde_json::from_str(&response.output).unwrap();
+        assert_eq!(value["files"], 0);
+        assert_eq!(value["recovery"].as_array().unwrap().len(), 0);
+        assert_eq!(value["refused"][0]["disk"], 1);
+        assert_eq!(value["physical_media_access"], false);
+        image[0] = 1;
+        fs::write(project.images_dir().join(&attempt.image_file), image).unwrap();
+        assert!(crate::cli::run(&args, project.root()).is_err());
         fs::remove_dir_all(project.root()).unwrap();
     }
 
@@ -2155,7 +2211,7 @@ mod tests {
     }
 
     #[test]
-    fn pre_upgrade_forensic_deleted_v1_generation_reuses_without_rewriting_its_evidence() {
+    fn forensic_v2_preserves_v1_and_reuses_its_own_verified_generation() {
         let (project, attempt, _) = fixture(&[34]);
         let first = recover_deleted_attempt(
             &project.images_dir(),
@@ -2169,15 +2225,20 @@ mod tests {
         let mut report: RecoveryReport =
             serde_json::from_slice(&fs::read(&first.report_path).unwrap()).unwrap();
         report.native_engine_version = 4;
+        report.deleted.as_mut().unwrap().engine_version = 1;
+        let old_output = first
+            .output_directory
+            .with_file_name("attempt_001_deleted_v1");
+        let old_report = first
+            .report_path
+            .with_file_name("attempt_001_deleted_v1.json");
+        fs::rename(&first.output_directory, &old_output).unwrap();
+        fs::rename(&first.report_path, &old_report).unwrap();
         let old_bytes = serde_json::to_vec_pretty(&report).unwrap();
-        fs::write(
-            first.output_directory.join(extraction::FAT12_REPORT_NAME),
-            &old_bytes,
-        )
-        .unwrap();
-        fs::write(&first.report_path, &old_bytes).unwrap();
+        fs::write(old_output.join(extraction::FAT12_REPORT_NAME), &old_bytes).unwrap();
+        fs::write(&old_report, &old_bytes).unwrap();
         extraction::write_native_managed_metadata(
-            &first.output_directory,
+            &old_output,
             &project.images_dir().join(&attempt.image_file),
             &attempt.sha256,
             hash(&old_bytes),
@@ -2192,10 +2253,21 @@ mod tests {
             &|_| {},
         )
         .unwrap();
-        assert!(repeated.reused);
-        assert_eq!(repeated.native_engine_version, 4);
-        assert_eq!(fs::read(&first.report_path).unwrap(), old_bytes);
+        assert!(!repeated.reused);
+        assert_eq!(fs::read(&old_report).unwrap(), old_bytes);
+        extraction::verify_managed_extraction(&old_output, &attempt.sha256).unwrap();
         assert_eq!(repeated.output_directory, first.output_directory);
+        let reused = recover_deleted_attempt(
+            &project.images_dir(),
+            &project.extracted_dir(),
+            &project.recovery_dir(),
+            1,
+            &attempt,
+            &|_| {},
+        )
+        .unwrap();
+        assert!(reused.reused);
+        assert_eq!(fs::read(&old_report).unwrap(), old_bytes);
         fs::remove_dir_all(project.root()).unwrap();
     }
 

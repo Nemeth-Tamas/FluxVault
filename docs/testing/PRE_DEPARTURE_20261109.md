@@ -6,6 +6,8 @@ The development engine has already refreshed the modern 136 project without resc
 
 ## Physical opportunities, not recovery guarantees
 
+**November 1 operator correction:** prioritize extracting the existing GW evidence, not more routine rereads. The six confirmed rereads of 123/017/022/040/066/027 all reproduced their previous image hashes and unresolved maps exactly, with zero additional recovered sectors. **125 was not read; the planned 128 read was cancelled.** No more physical reads are scheduled. The table below is a historical opportunity list, not a request to feed disks; reconsider a specific read only when saved-data analysis demonstrates a concrete need.
+
 Saved-only `recovery impact all --json` inspected all 136 selected images with no refusals or writes. Its live-chain scope reports 86 problem-sector records, 13 known files with problem dependencies, 16 incomplete/ambiguous files and one unknown-filesystem disk. The 86 includes two confirmed cross-reader conflicts on 133; it is **not 86 newly measured unreadable sectors**. The impact report's 25 attention labels differ from the broader audit's 29; they measure different scopes.
 
 If time allows another read-only session, prioritize actual file/metadata dependencies rather than scan the entire collection again:

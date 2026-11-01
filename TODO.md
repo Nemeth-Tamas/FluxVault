@@ -6,6 +6,8 @@ For operating the current build, start with [README](README.md), [the beginner/a
 
 ## Frozen v1 release scope — approved 2026-10-18
 
+**2026-11-01 direction:** work on extraction/recovery from the existing USB/GW collection. Six targeted rereads reproduced the previous images without gains; further routine feeding was stopped at the operator's request (125/128 not read). Forensic deleted engine 2 searches validated unallocated signatures without a surviving entry; `recovery extract all --include-deleted` processes saved labels in one invocation. This stays explicit and separate from normal live delivery; the measured DMDE-yield requirement below remains open. [Recovery and measured scope](docs/recovery/DELETED_AND_FRAGMENT_RECOVERY.md).
+
 The operator explicitly approved shipping the existing supported **scan → recovery → conversion → reports → ZIP** workflow. This is a release boundary, not a claim that all long-term research targets below are solved. Stop adding recovery research to the v1 critical path.
 
 V1 supports the qualified single-GW station and existing optional USB + GW workflow, supported IBM/FAT12 automatic recovery/extraction, separate damaged-file evidence, Office/PDF conversion, stop/resume and verified archival handoff. `fv finish` is the short saved-image finishing command; the customer extracts the ZIP and opens `START_HERE.html`. Fatal integrity failures still refuse; partial/unknown results keep attention. [Operator release guide](docs/guides/V1_RELEASE.md).

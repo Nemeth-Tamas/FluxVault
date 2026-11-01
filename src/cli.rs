@@ -174,8 +174,8 @@ Usage:
                                     Build/reuse an evidence-checked image composite
   fluxvault recovery fat N [--project PATH]
                                     Reconstruct only provable mirrored FAT sectors
-  fluxvault recovery extract N [--include-deleted] [--project PATH]
-                                    Recover intact/signature files offline; deleted opt-in stays forensic-only
+  fluxvault recovery extract N|all [--include-deleted] [--project PATH]
+                                    Recover files offline; all requires --include-deleted and stays forensic-only
   fluxvault recovery documents N [--project PATH] [--language hu|en]
   fluxvault recovery snapshot N [--project PATH] [--plan] [--json]
                                     Separate unverified byte candidates; no acquisition map invented

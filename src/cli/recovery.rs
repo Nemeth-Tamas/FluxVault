@@ -77,6 +77,79 @@ pub(super) fn run_advanced(
         });
     }
 
+    if positional[1] == "extract" && positional[2] == "all" {
+        if !include_deleted {
+            return Err("Use extract all for normal live files, or recovery extract all --include-deleted for separate forensic candidates".into());
+        }
+        let disks = imaging::load_project_statistics(&project.images_dir())?.disks;
+        let mut recovered = Vec::new();
+        let mut refused = Vec::new();
+        let mut lines = Vec::new();
+        for (index, disk) in disks.iter().enumerate() {
+            crate::cancellation::check()?;
+            let number = disk.disk_number;
+            eprintln!(
+                "[FORENSIC] {}/{}: saved disk {number:03}",
+                index + 1,
+                disks.len()
+            );
+            let attempts = imaging::load_attempts_for_disk(&project.images_dir(), number)?;
+            let attempt = imaging::best_attempt(&attempts).ok_or("Disk has no saved images")?;
+            match fat12_recovery::recover_deleted_attempt(
+                &project.images_dir(),
+                &project.extracted_dir(),
+                &project.recovery_dir(),
+                number,
+                attempt,
+                &|s| eprintln!("{s}"),
+            ) {
+                Ok(result) => {
+                    lines.push(format!(
+                        "{number:03}: {} forensic candidates{} | {}",
+                        result.files,
+                        if result.reused {
+                            " (verified reuse)"
+                        } else {
+                            ""
+                        },
+                        result.output_directory.display()
+                    ));
+                    recovered.push(result);
+                }
+                Err(reason)
+                    if reason.starts_with(
+                        "Deleted-entry recovery needs an evidence-supported FAT12 layout;",
+                    ) =>
+                {
+                    lines.push(format!(
+                        "{number:03}: unsupported filesystem; no forensic files exported"
+                    ));
+                    refused.push(json!({"disk":number,"reason":reason}));
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "Disk {number:03}: {error}; completed forensic generations preserved"
+                    ));
+                }
+            }
+        }
+        let files: usize = recovered.iter().map(|r| r.files).sum();
+        let exit_code = if disks.is_empty() { 0 } else { 3 };
+        return Ok(CliResponse {
+            output: if json_output {
+                json!({"recovery":recovered,"refused":refused,"files":files,"disks":disks.len(),"physical_media_access":false,"default_delivery_changed":false}).to_string()
+            } else {
+                format!(
+                    "{}\n{} forensic candidates across {} saved labels; {} unsupported layouts.\nSeparate Recovery folders only. Default live extraction, conversion and delivery are unchanged; no physical media accessed.",
+                    lines.join("\n"),
+                    files,
+                    disks.len(),
+                    refused.len()
+                )
+            },
+            exit_code,
+        });
+    }
     let disk_number = positional[2]
         .parse::<u32>()
         .ok()
@@ -109,7 +182,7 @@ pub(super) fn run_advanced(
                         json!({"recovery":result,"physical_media_access":false,"default_delivery_changed":false}).to_string()
                     } else {
                         format!(
-                            "Disk {disk_number:03}: {} forensic deleted candidates{} ({} surviving-chain files; {} validated signature candidates). {} entries examined; {} skipped.\nFolder: {}\nReport: {}\nWARNING: {}\nDefault live extraction, conversion and delivery are unchanged; no physical media accessed.",
+                            "Disk {disk_number:03}: {} forensic deleted/unallocated candidates{} ({} surviving-chain files; {} validated signature candidates). {} entries examined; {} skipped. Unallocated search: {} regions / {} bytes.\nFolder: {}\nReport: {}\nWARNING: {}\nDefault live extraction, conversion and delivery are unchanged; no physical media accessed.",
                             result.files,
                             if result.reused {
                                 " (verified result reused)"
@@ -120,6 +193,8 @@ pub(super) fn run_advanced(
                             result.carved_files,
                             result.deleted_entries_examined,
                             result.skipped_entries,
+                            result.unallocated_regions_scanned,
+                            result.unallocated_bytes_scanned,
                             result.output_directory.display(),
                             result.report_path.display(),
                             result

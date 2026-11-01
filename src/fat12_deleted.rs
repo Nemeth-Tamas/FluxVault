@@ -2,6 +2,8 @@
 use super::*;
 use crate::carving::{self, Region};
 
+pub const ENGINE_VERSION: u32 = 2;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeletedEntry {
     pub directory_entry_offset: usize,
@@ -20,6 +22,10 @@ pub struct DeletedAnalysis {
     pub surviving_chain_files: Vec<FileRecord>,
     pub skipped: Vec<Issue>,
     pub contiguous_hypotheses: usize,
+    #[serde(default)]
+    pub unallocated_regions_scanned: usize,
+    #[serde(default)]
+    pub unallocated_bytes_scanned: usize,
     pub original_names_known: bool,
     pub customer_delivery_certified: bool,
     pub warning: String,
@@ -58,9 +64,9 @@ pub(crate) fn analyze_deleted(
         }
     }
     let mut result = DeletedAnalysis {
-        engine_version: 1,
+        engine_version: ENGINE_VERSION,
         entries: analysis.deleted_entries.clone(),
-        warning: "Opt-in forensic candidates only, excluded from default live delivery. Deleted names are reconstructed; original first character and deleted LFN order are lost. Surviving allocation does not prove original content. Free-cluster contiguity is a hypothesis and requires independent signature validation. Deleted directories are not reconstructed; only entries in reachable readable directories are searched. Unknown bytes are never guessed or joined.".into(),
+        warning: "Opt-in forensic candidates only, excluded from default live delivery. Deleted names are reconstructed; original first character and deleted LFN order are lost. Surviving allocation does not prove original content. Free-cluster contiguity is a hypothesis and requires independent signature validation. The separate unallocated signature search can work without a directory entry; its original name, parent and live/deleted ownership are unknown. It excludes live ownership, deleted-entry claims, incoming FAT references, unavailable data and allocation not confirmed free by at least two readable agreeing FAT copies. Deleted directories and erased fragmented chains are not reconstructed. Unknown bytes are never guessed or joined.".into(),
         ..DeletedAnalysis::default()
     };
     let mut candidates = Vec::new();
@@ -237,6 +243,10 @@ pub(crate) fn analyze_deleted(
             result.surviving_chain_files.push(record);
         }
     }
+    let free_regions = unallocated_regions(image, analysis, &claims, &incoming);
+    result.unallocated_regions_scanned = free_regions.len();
+    result.unallocated_bytes_scanned = free_regions.iter().map(|r| r.lbas.len() * SECTOR).sum();
+    regions.extend(free_regions);
     let hashes = analysis
         .recovered_files
         .iter()
@@ -245,12 +255,76 @@ pub(crate) fn analyze_deleted(
         .collect::<Vec<_>>();
     let mut carved = carving::analyze(image, &analysis.bad_lbas, &regions, &hashes)?;
     for file in &mut carved.files {
+        if file.recovery_method == "unallocated_contiguous_signature_without_directory_entry" {
+            // Retain allocation proof for this payload, not the entire free run.
+            file.fat_links.retain(|link| {
+                let start = layout.cluster_start(link.cluster) * SECTOR;
+                let end = start + layout.sectors_per_cluster * SECTOR;
+                file.source_extents
+                    .iter()
+                    .any(|e| e.source_byte_offset < end && e.source_byte_offset + e.bytes > start)
+            });
+        }
         file.path = file
             .path
             .replacen("SignatureRecovery/", "DeletedRecovery/", 1);
     }
     carved.allocation_warning = Some(result.warning.clone());
     Ok((result, carved))
+}
+
+/// Independent signatures in contiguous free allocation, with no invented
+/// deleted-entry association. Never extend an entry's rejected/EOF-bounded
+/// hypothesis through this second search.
+fn unallocated_regions(
+    image: &[u8],
+    analysis: &Analysis,
+    claims: &BTreeMap<u16, usize>,
+    incoming: &BTreeMap<u16, Vec<u16>>,
+) -> Vec<Region> {
+    let layout = &analysis.layout;
+    let bad = analysis.bad_lbas.iter().copied().collect::<BTreeSet<_>>();
+    let owned = analysis
+        .owned_clusters
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>();
+    let mut result = Vec::<Region>::new();
+    let mut run: Option<Region> = None;
+    for c in 2..(layout.clusters + 2) as u16 {
+        let begin = layout.cluster_start(c);
+        let lbas = begin..begin + layout.sectors_per_cluster;
+        let link = layout.link(image, &bad, c).ok().filter(|l| {
+            l.next == 0
+                && l.copies.len() >= 2
+                && !owned.contains(&c)
+                && !claims.contains_key(&c)
+                && !incoming.contains_key(&c)
+                && !lbas.clone().any(|lba| bad.contains(&(lba as u64)))
+        });
+        if let Some(link) = link {
+            let r =
+                run.get_or_insert_with(|| Region {
+                    lbas: Vec::new(),
+                    method: "unallocated_contiguous_signature_without_directory_entry".into(),
+                    allocation_scope:
+                        "free_allocation_original_name_parent_and_live_deleted_ownership_unknown"
+                            .into(),
+                    fat_links: Vec::new(),
+                    metadata_lbas: analysis.layout_evidence.source_lbas.clone(),
+                    byte_length: None,
+                    parent_file: None,
+                });
+            r.lbas.extend(lbas.map(|l| l as u64));
+            r.fat_links.push(link);
+        } else if let Some(r) = run.take() {
+            result.push(r);
+        }
+    }
+    if let Some(r) = run {
+        result.push(r);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -374,5 +448,103 @@ mod tests {
             set_fat(&mut img, copy, 3, 0xfff);
         }
         assert!(recover(&img, &[]).1.files.is_empty());
+    }
+
+    #[test]
+    fn entryless_free_signatures_recover_exact_bytes_without_inventing_file_ownership() {
+        let mut img = image();
+        let payload = [b"{\\rtf1 ".as_slice(), &vec![b'x'; 800], b"}"].concat();
+        let at = 33 * 512 + 17;
+        img[at..at + payload.len()].copy_from_slice(&payload);
+        let original = img.clone();
+        let normal = super::super::analyze(&img, &[]).unwrap();
+        assert!(normal.recovered_files.is_empty());
+        let (regions, _, _) = super::super::orphan_regions(&img, &normal);
+        assert!(
+            carving::analyze(&img, &[], &regions, &[])
+                .unwrap()
+                .files
+                .is_empty()
+        );
+        let (result, carved) = analyze_deleted(&img, &normal).unwrap();
+        assert_eq!(result.engine_version, 2);
+        assert!(result.entries.is_empty());
+        assert!(result.unallocated_bytes_scanned > payload.len());
+        assert_eq!(carved.files.len(), 1);
+        let file = &carved.files[0];
+        assert_eq!(carving::file_bytes(&img, file).unwrap(), payload);
+        assert_eq!(file.source_extents[0].source_byte_offset, at);
+        assert!(file.parent_file.is_none());
+        assert_eq!(file.fat_links.len(), 2);
+        assert!(file.allocation_scope.contains("ownership_unknown"));
+        assert!(
+            file.fat_links
+                .iter()
+                .all(|l| l.next == 0 && l.copies.len() == 2)
+        );
+        assert!(!file.original_name_known && !file.customer_delivery_certified);
+        assert_eq!(img, original);
+    }
+
+    #[test]
+    fn entryless_search_cannot_cross_data_allocation_claim_or_metadata_boundaries() {
+        for scenario in 0..7 {
+            let mut img = image();
+            let payload = [b"{\\rtf1 ".as_slice(), &vec![b'x'; 700], b"}"].concat();
+            let at = 33 * 512 + 400;
+            img[at..at + payload.len()].copy_from_slice(&payload);
+            let bad = match scenario {
+                1 => vec![34],
+                5 => vec![10],
+                _ => vec![],
+            };
+            match scenario {
+                0 => {
+                    for copy in 0..2 {
+                        set_fat(&mut img, copy, 3, 0xfff);
+                    }
+                }
+                2 => set_fat(&mut img, 1, 3, 0xfff),
+                3 => {
+                    super::super::tests::entry(&mut img, 19 * 512, b"LIVE    TXT", 3, 1, false);
+                }
+                4 => {
+                    for copy in 0..2 {
+                        set_fat(&mut img, copy, 9, 3);
+                    }
+                }
+                6 => {
+                    super::super::tests::entry(&mut img, 19 * 512, b"ERASED  TXT", 3, 1, false);
+                    img[19 * 512] = 0xe5;
+                }
+                _ => (),
+            }
+            let (_, carved) = recover(&img, &bad);
+            assert!(carved.files.is_empty(), "scenario {scenario}");
+        }
+    }
+
+    #[test]
+    fn unallocated_search_rejects_truncated_signatures_and_deduplicates_live_payloads() {
+        let mut img = image();
+        file(&mut img, 19 * 512, b"LIVE    RTF", 2, b"{\\rtf1 same}");
+        let duplicate = b"{\\rtf1 same}";
+        img[35 * 512..35 * 512 + duplicate.len()].copy_from_slice(duplicate);
+        let truncated = b"{\\rtf1 truncated!!";
+        img[36 * 512..36 * 512 + truncated.len()].copy_from_slice(truncated);
+        let (_, carved) = recover(&img, &[]);
+        assert!(carved.files.is_empty());
+        assert!(
+            carved
+                .rejected
+                .iter()
+                .any(|r| r.reason.contains("Duplicate"))
+        );
+        assert!(
+            carved
+                .rejected
+                .iter()
+                .any(|r| r.format == "rtf" && !r.reason.contains("Duplicate"))
+        );
     }
 }

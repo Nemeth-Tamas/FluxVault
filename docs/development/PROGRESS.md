@@ -1,5 +1,13 @@
 # FluxVault progress — 2026-10-18, supported v1 release
 
+## Saved-image extraction — November 1, 2026
+
+The operator stopped further routine rereads: the six completed repeats reproduced the previous images exactly; 125/128 were not read. The priority is extraction from existing GW evidence. Forensic engine **2** adds bounded unallocated signature recovery without surviving directory entries, requiring at least two agreeing readable FAT copies and excluding live/deleted-entry claims, incoming links, unknown allocation and unreadable data. `recovery extract all --include-deleted` runs the same saved-only service across a collection with one audit refresh; unsupported layouts are recorded, while integrity failures refuse. Normal deleted-off/live processing is unchanged and v1 evidence stays intact.
+
+Actual 136-label run: **34.4 seconds**, **392 forensic candidates on 53 labels**, one unsupported program filesystem (101). The new search contributes **193 candidates on 35 labels**, all absent by full hash/size from normal selected payloads: 69 Office containers, five RTFs, two ZIPs, 117 images. All 392 payloads replay exactly from source extents; all **7,916** earlier protected files are unchanged. Actual application interoperability converts all **62 supported new Office/RTF candidates** successfully, zero partial/failure/timeout. Other compound containers and original semantics are not certified. Five previously unmatched historical payloads are available through the existing deleted-entry path; entryless candidates add zero exact historical matches, and ordinary comparison remains 985/1,159. This is useful additional forensic recovery, not an inflated live-file/DMDE-parity score.
+
+**889 routine tests / 34 opt-ins**, formatting, locked all-target checking, strict lint and isolated optimized build pass. Checklist stays **465/479**; no denominator expansion. Old root delivery ZIP and installed stable v1 remain unchanged. [Commands, scope and evidence](../recovery/DELETED_AND_FRAGMENT_RECOVERY.md#saved-136-disk-run--november-1-2026).
+
 ## Recovery push — October 31, 2026
 
 New priority: the 136 original floppies leave **November 9**; keep the 22 incoming floppies in a separate project. Word engine **8** adds strict source-mapped Word97+ subdocument text (headers/footers, notes, comments, textboxes), separately labelled from the main body. Editable-v2 renders otherwise XML-incompatible observed controls as explicit local-CP editorial notices without interpreting fields or changing the raw text. Every earlier generation remains preserved.

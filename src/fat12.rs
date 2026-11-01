@@ -27,6 +27,7 @@ mod deleted_recovery;
 mod directory_recovery;
 #[path = "fat12_fragmented.rs"]
 mod fragmented_recovery;
+pub use deleted_recovery::ENGINE_VERSION as DELETED_ENGINE_VERSION;
 pub(crate) use deleted_recovery::analyze_deleted;
 pub use deleted_recovery::{DeletedAnalysis, DeletedEntry};
 pub(crate) use fragmented_recovery::hypotheses as fragmented_hypotheses;
