@@ -385,6 +385,8 @@ fn diverse_overlap_matches(
 ) -> bool {
     let mut payloads = BTreeSet::new();
     let mut cylinders = BTreeSet::new();
+    let mut matching = 0;
+    let mut disagreements = 0;
     for (lba, (a, b)) in first
         .chunks_exact(512)
         .zip(later.chunks_exact(512))
@@ -394,14 +396,22 @@ fn diverse_overlap_matches(
             continue;
         }
         if a != b {
-            return false;
+            disagreements += 1;
+            continue;
         }
+        matching += 1;
         // Uniform filler and repeated payloads are weak identity evidence.
         if a.iter().any(|byte| *byte != a[0]) && payloads.insert(a) {
             cylinders.insert(lba / sectors_per_cylinder);
         }
     }
-    payloads.len() >= MIN_MATCHING_CONTROLS && cylinders.len() >= 2
+    // A single unreadable-on-replay sector should not block an entire disk
+    // when the overlapping content strongly supports the same identity.
+    // Aggregation below keeps differing values as conflicts with both sources.
+    let strong_agreement = matching >= 128 && payloads.len() >= 32;
+    payloads.len() >= MIN_MATCHING_CONTROLS
+        && cylinders.len() >= 2
+        && (disagreements == 0 || (disagreements == 1 && strong_agreement))
 }
 
 fn sparse_control_cylinders(
@@ -2156,7 +2166,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sparse_first_pass_controls_require_diverse_agreement_and_reject_any_difference() {
+    fn sparse_first_pass_controls_require_diverse_agreement_and_bound_disagreement() {
         let sectors_per_cylinder = 36;
         let sector_count = 80 * sectors_per_cylinder;
         let mut first = vec![0; sector_count * 512];
@@ -2181,6 +2191,22 @@ mod tests {
         assert_eq!(controls, [0, 1, 2, 3]);
 
         later[512] ^= 0xff;
+        assert!(diverse_overlap_matches(
+            &first,
+            &first_bad,
+            &later,
+            &BTreeSet::new(),
+            sectors_per_cylinder
+        ));
+        let short_overlap = (72..sector_count as u64).collect();
+        assert!(!diverse_overlap_matches(
+            &first,
+            &first_bad,
+            &later,
+            &short_overlap,
+            sectors_per_cylinder
+        ));
+        later[1024] ^= 0xff;
         assert!(!diverse_overlap_matches(
             &first,
             &first_bad,
