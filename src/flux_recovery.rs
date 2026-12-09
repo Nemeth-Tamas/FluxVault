@@ -374,6 +374,62 @@ pub(crate) fn verify_catalog_metadata(
     Ok(())
 }
 
+const MIN_MATCHING_CONTROLS: usize = 16;
+
+fn diverse_overlap_matches(
+    first: &[u8],
+    first_bad: &BTreeSet<u64>,
+    later: &[u8],
+    later_bad: &BTreeSet<u64>,
+    sectors_per_cylinder: usize,
+) -> bool {
+    let mut payloads = BTreeSet::new();
+    let mut cylinders = BTreeSet::new();
+    for (lba, (a, b)) in first
+        .chunks_exact(512)
+        .zip(later.chunks_exact(512))
+        .enumerate()
+    {
+        if first_bad.contains(&(lba as u64)) || later_bad.contains(&(lba as u64)) {
+            continue;
+        }
+        if a != b {
+            return false;
+        }
+        // Uniform filler and repeated payloads are weak identity evidence.
+        if a.iter().any(|byte| *byte != a[0]) && payloads.insert(a) {
+            cylinders.insert(lba / sectors_per_cylinder);
+        }
+    }
+    payloads.len() >= MIN_MATCHING_CONTROLS && cylinders.len() >= 2
+}
+
+fn sparse_control_cylinders(
+    first: &[u8],
+    bad: &BTreeSet<u64>,
+    sectors_per_cylinder: usize,
+) -> Vec<u32> {
+    let mut ranked = Vec::new();
+    for cylinder in 0..80 {
+        let start = cylinder * sectors_per_cylinder;
+        let distinct = (start..start + sectors_per_cylinder)
+            .filter(|lba| !bad.contains(&(*lba as u64)))
+            .map(|lba| &first[lba * 512..(lba + 1) * 512])
+            .filter(|sector| sector.iter().any(|byte| *byte != sector[0]))
+            .collect::<BTreeSet<_>>()
+            .len();
+        if distinct > 0 {
+            ranked.push((std::cmp::Reverse(distinct), cylinder as u32));
+        }
+    }
+    ranked.sort_unstable();
+    ranked
+        .into_iter()
+        .take(4)
+        .map(|(_, cylinder)| cylinder)
+        .collect()
+}
+
 fn aggregate(
     project: &ProjectState,
     disk: u32,
@@ -441,7 +497,10 @@ fn aggregate(
                         == sources[0].1.0[*lba * 512..(*lba + 1) * 512]
             })
             .count();
-        if matching_controls < 16 {
+        if matching_controls < MIN_MATCHING_CONTROLS
+            && (!e.controls.is_empty()
+                || !diverse_overlap_matches(&sources[0].1.0, &sources[0].1.1, bytes, bad, spt * 2))
+        {
             return Err(
                 "Not enough matching control sectors to accept another capture; evidence retained"
                     .to_owned(),
@@ -490,6 +549,11 @@ fn aggregate(
             "Control sectors disagree; disk identity may have changed. No image published"
                 .to_owned(),
         );
+    }
+    if e.controls.is_empty() {
+        // Even a heavily damaged first pass can supply useful identity
+        // controls for future targeted reads.
+        e.controls = sparse_control_cylinders(&sources[0].1.0, &sources[0].1.1, spt * 2);
     }
     Ok(e)
 }
@@ -2090,6 +2154,61 @@ fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_first_pass_controls_require_diverse_agreement_and_reject_any_difference() {
+        let sectors_per_cylinder = 36;
+        let sector_count = 80 * sectors_per_cylinder;
+        let mut first = vec![0; sector_count * 512];
+        let first_bad = (0..sector_count as u64)
+            .filter(|lba| lba % 36 >= 18)
+            .collect::<BTreeSet<_>>();
+        for (lba, sector) in first.chunks_exact_mut(512).enumerate() {
+            if !first_bad.contains(&(lba as u64)) {
+                sector[..4].copy_from_slice(&(lba as u32 + 1).to_le_bytes());
+            }
+        }
+        let mut later = first.clone();
+        later[18 * 512..19 * 512].fill(42);
+        assert!(diverse_overlap_matches(
+            &first,
+            &first_bad,
+            &later,
+            &BTreeSet::new(),
+            sectors_per_cylinder
+        ));
+        let controls = sparse_control_cylinders(&first, &first_bad, sectors_per_cylinder);
+        assert_eq!(controls, [0, 1, 2, 3]);
+
+        later[512] ^= 0xff;
+        assert!(!diverse_overlap_matches(
+            &first,
+            &first_bad,
+            &later,
+            &BTreeSet::new(),
+            sectors_per_cylinder
+        ));
+        let only_one_cylinder_readable = (36..sector_count as u64).collect();
+        assert!(!diverse_overlap_matches(
+            &first,
+            &first_bad,
+            &first,
+            &only_one_cylinder_readable,
+            sectors_per_cylinder
+        ));
+        let mut repeated = vec![0; first.len()];
+        for sector in repeated.chunks_exact_mut(512) {
+            sector[0] = 1;
+        }
+        assert!(!diverse_overlap_matches(
+            &repeated,
+            &first_bad,
+            &repeated,
+            &BTreeSet::new(),
+            sectors_per_cylinder
+        ));
+    }
+
     #[test]
     fn gw_publication_every_durable_cut_resumes_one_slot_and_refuses_changed_outputs() {
         struct NoHardware;
